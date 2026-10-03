@@ -6036,10 +6036,9 @@ function updateAccountState(token, name, headers, fingerprint, options) {
  * the dashboard — fed by the probe, which writes only to `persistedState` — showed
  * it perfectly healthy. That gap is the "VDM thinks it's blocked and it isn't" case.
  *
- * A real 429's retry-after still outranks the probe: `accountState.update()`
- * preserves an active cooldown by design, because the probe uses a cheap model and
- * therefore cannot see a per-model cap (the weekly Opus one). An 'allowed' here is
- * not evidence that such a cooldown has lifted.
+ * Il probe non prova che un limite Opus sia caduto: quelli restano in modelBlocks.
+ * Una lettura completa e consentita può però rimuovere il vecchio blocco
+ * account-wide già riconosciuto come errato all'avvio, anche dopo un reset esterno.
  */
 function reconcileFromProbe(token, data) {
   if (!data) return;
@@ -6060,6 +6059,16 @@ function reconcileFromProbe(token, data) {
   // `unified-status` would arrive looking like a complete reading of 0%.
   const headers = { 'anthropic-ratelimit-unified-status': stillLimited ? 'limited' : 'allowed' };
   const seen = data.rateHeaders || {};
+  const fresh5h = parseFloat(seen['anthropic-ratelimit-unified-5h-utilization']);
+  const fresh7d = parseFloat(seen['anthropic-ratelimit-unified-7d-utilization']);
+  // Stesso criterio dell'avvio, ma solo con due misure reali: un header assente
+  // o invalido non dimostra che la quota sia stata azzerata.
+  if (seen['anthropic-ratelimit-unified-status'] === 'allowed'
+      && Number.isFinite(fresh5h) && fresh5h >= 0
+      && Number.isFinite(fresh7d) && fresh7d >= 0
+      && isMisfiledModelCooldown({ ...prev, utilization5h: fresh5h, utilization7d: fresh7d })) {
+    accountState.clearBillingCooldown(token);
+  }
   const copy = (key, value) => { if (seen[key] !== undefined) headers[key] = String(value); };
   copy('anthropic-ratelimit-unified-5h-utilization', data.fiveH?.utilization);
   copy('anthropic-ratelimit-unified-7d-utilization', data.sevenD?.utilization);
@@ -6918,22 +6927,20 @@ setInterval(async () => {
 }, REFRESH_CHECK_INTERVAL);
 
 // ── Unblock sweep ──
-// Re-probe accounts that are marked `limited` with no active cooldown. Those are
-// exactly the ones that can never clear themselves: the pickers skip them, so no
-// traffic reaches them, so nothing refreshes their state. Without this the fix in
-// reconcileFromProbe() would only work while a dashboard tab happened to be open
-// polling /api/profiles.
-//
-// Deliberately narrow: an account with no state at all is left alone, because a
-// probe would start its rate-limit window (the whole point of `conserve`), and one
-// inside a real cooldown is left alone because the probe cannot see a per-model cap.
+// Ricontrolla anche i blocchi account-wide lunghi: un reset esterno può liberare
+// la quota prima del retry-after. Senza dashboard aperta nessun picker li usa,
+// quindi nessuna risposta potrebbe aggiornare lo stato. I veri limiti per modello
+// restano separati; burst brevi, Extra Usage e permessi conservano il cooldown.
+// Gli account senza stato restano dormienti, per non avviare la finestra conserve.
 const UNBLOCK_SWEEP_INTERVAL = 2 * 60 * 1000;
 async function unblockSweep() {
   const now = Date.now();
   for (const acct of loadAllAccountTokens()) {
+    if (acct.disabled) continue;
     const st = accountState.get(acct.token);
     if (!st || !st.limited) continue;
-    if (st.retryAfter && st.retryAfter > now) continue;
+    const recheckPlan = st.blockKind === 'model' && st.retryAfter - now >= 3600_000;
+    if (st.retryAfter && st.retryAfter > now && !recheckPlan) continue;
     try {
       const fp = getFingerprintFromToken(acct.token);
       await getRateLimitsForToken(acct.token, fp, { allowProbe: true });

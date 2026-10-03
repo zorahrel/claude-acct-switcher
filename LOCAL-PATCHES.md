@@ -14,6 +14,26 @@ survives an upgrade; run it first after re-applying:
 
 ---
 
+## 2026-10-03 - un reset esterno lascia l'account bloccato fino al vecchio retry-after
+
+**Causa:** il probe riportava `allowed`, 5h 0% e 7d 0%, mentre il picker conservava
+un cooldown account-wide di due giorni. La pulizia esisteva solo all'avvio.
+
+**Fix:** `reconcileFromProbe()` applica lo stesso criterio dell'avvio durante il
+funzionamento: blocco `model` account-wide con almeno 1h residua, entrambe le
+utilizzazioni realmente ricevute, finite, non negative e sotto il 90%, stato raw
+`allowed`. Cancella il cooldown, persiste lo stato e poi sveglia le richieste in
+attesa. I veri blocchi per modello, Extra Usage, permessi e burst brevi restano.
+Lo sweep ricontrolla questi blocchi ogni 2 minuti anche senza dashboard aperta,
+saltando gli account disabilitati; con la cache di 5 minuti il reset viene rilevato
+entro circa 6 minuti, se Anthropic risponde normalmente.
+
+**Prova:** `test/quota-reset.test.mjs` fallisce sul codice precedente (3 fail su 9)
+e passa sul fix. Suite seriale completa: 332/332. Patch installata nel daemon;
+richiesta reale `claude-opus-5-5` attraverso VDM: HTTP 200 in 4,598 s.
+
+---
+
 ## 2026-09-25 (later) - the hold let go one second before the account came back
 
 **Symptom:** at every 5h reset of the day (05:20, 10:20) every parked request got
