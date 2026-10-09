@@ -4140,8 +4140,8 @@ function renderApiProfiles(profiles) {
     '<div class="api-account-row"><div class="api-account-meta">' + escHtml(p.label) +
     '</div>' +
     '<label>Priority <input type="number" min="-1000" max="1000" value="' + Number(p.priority || 0) + '" id="api-priority-' + escHtml(p.name) + '"></label>' +
-    '<button onclick="saveApiProfile(\'' + escHtml(p.name) + '\')">Save</button>' +
-    '<button onclick="toggleApiProfile(\'' + escHtml(p.name) + '\',' + (!p.disabled) + ')">' + (p.disabled ? 'Enable' : 'Disable') + '</button></div>'
+    '<button onclick="saveApiProfile(\\'' + escHtml(p.name) + '\\')">Save</button>' +
+    '<button onclick="toggleApiProfile(\\'' + escHtml(p.name) + '\\',' + (!p.disabled) + ')">' + (p.disabled ? 'Enable' : 'Disable') + '</button></div>'
   ).join('');
 }
 
