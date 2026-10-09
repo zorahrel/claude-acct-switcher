@@ -1,6 +1,7 @@
 # Account credentials (NEVER commit these)
 accounts/
 *.label
+api-accounts.json
 
 # Runtime config and data
 config.json

@@ -9,7 +9,8 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 import { existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, unlinkSync, renameSync, readlinkSync } from 'node:fs';
-import { Transform, PassThrough } from 'node:stream';
+import { Transform, PassThrough, Readable } from 'node:stream';
+import { routeApiFallback, readApiAccounts, writeApiAccounts, safeApiProfiles, isOAuthPotentiallySelectable } from './api-accounts.mjs';
 import {
   IS_WINDOWS, HOME, currentUser, credentialStoreLabel,
   readCredentials, writeCredentials, safeCredentialError,
@@ -1456,7 +1457,24 @@ async function handleAPI(req, res) {
     const allExhausted = allAccounts.length > 0 &&
       allAccounts.every(a => !isAccountAvailable(a.token, a.expiresAt));
     const earliestReset = allExhausted ? getEarliestReset() : null;
-    json(res, { profiles, stats, probeStats, allExhausted, earliestReset, rotationStrategy: settings.rotationStrategy, queueStats: getQueueStats(), passthrough: _circuitOpen && (Date.now() - _circuitOpenAt <= CIRCUIT_COOLDOWN_MS) });
+    json(res, { profiles, apiProfiles: safeApiProfiles(), stats, probeStats, allExhausted, earliestReset, rotationStrategy: settings.rotationStrategy, queueStats: getQueueStats(), passthrough: _circuitOpen && (Date.now() - _circuitOpenAt <= CIRCUIT_COOLDOWN_MS) });
+    return true;
+  }
+
+  if (url.pathname === '/api/api-profiles' && req.method === 'PATCH') {
+    const body = JSON.parse(await readBody(req));
+    const accounts = readApiAccounts();
+    const account = accounts.find(item => item.name === body.name);
+    if (!account) { json(res, { error: 'API account not found' }, 404); return true; }
+    if (body.priority !== undefined) {
+      if (!Number.isInteger(Number(body.priority)) || Number(body.priority) < -1000 || Number(body.priority) > 1000) {
+        json(res, { error: 'priority must be an integer from -1000 to 1000' }, 400); return true;
+      }
+      account.priority = Number(body.priority);
+    }
+    if (body.disabled !== undefined) account.disabled = !!body.disabled;
+    writeApiAccounts(accounts);
+    json(res, { profiles: safeApiProfiles() });
     return true;
   }
 
@@ -3369,6 +3387,10 @@ function renderHTML() {
   }
   .savings-chart-total .saved { color: var(--green); font-weight: 600; }
   .savings-chart-total .over { color: var(--red); font-weight: 600; }
+  .api-accounts { margin-bottom: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+  .api-account-row { display:flex; align-items:center; gap:.75rem; padding:.5rem 0; border-top:1px solid var(--border); }
+  .api-account-row input { width:5rem; }
+  .api-account-meta { flex:1; }
 </style>
 </head>
 <body>
@@ -3382,7 +3404,7 @@ function renderHTML() {
 
   <div id="exhausted-banner" class="exhausted-banner" style="display:none">
     <span class="exhausted-icon">!</span>
-    <span>No selectable accounts. Next retry: <strong id="exhausted-reset"> -</strong></span>
+    <span>No selectable OAuth accounts. Next retry: <strong id="exhausted-reset"> -</strong></span>
   </div>
 
   <div class="tabs">
@@ -3395,6 +3417,7 @@ function renderHTML() {
   </div>
 
   <div id="tab-accounts" class="tab-content active">
+    <section id="api-accounts" class="api-accounts" style="display:none"></section>
     <div id="accounts" class="accounts">
       <div class="empty-state">Loading...</div>
     </div>
@@ -4027,6 +4050,7 @@ function renderVelocityInline(p) {
 }
 
 let _lastProfilesHash = '';
+let _lastApiProfilesHash = '';
 var _cachedProfiles = [];
 let _lastActivityHash = '';
 let _lastStatsHash = '';
@@ -4040,7 +4064,7 @@ function quickHash(obj) {
 async function refresh() {
   try {
     const resp = await fetch('/api/profiles');
-    const { profiles, stats, probeStats, allExhausted, earliestReset, rotationStrategy, queueStats } = await resp.json();
+    const { profiles, apiProfiles = [], stats, probeStats, allExhausted, earliestReset, rotationStrategy, queueStats } = await resp.json();
     _cachedProfiles = profiles;
     const ph = quickHash(profiles);
     if (ph !== _lastProfilesHash) {
@@ -4048,6 +4072,11 @@ async function refresh() {
       renderAccounts(profiles, _firstRender);
     }
     document.getElementById('account-count').textContent = profiles.length;
+    const apiHash = quickHash(apiProfiles);
+    if (apiHash !== _lastApiProfilesHash) {
+      _lastApiProfilesHash = apiHash;
+      renderApiProfiles(apiProfiles);
+    }
     if (rotationStrategy) {
       const strategyNames = { sticky: 'Sticky', conserve: 'Conserve', 'round-robin': 'Round-robin', spread: 'Spread', 'drain-first': 'Drain first', balance: 'Balance', priority: 'Priority' };
       document.getElementById('current-strategy').textContent = ' \\u00b7 ' + (strategyNames[rotationStrategy] || rotationStrategy);
@@ -4101,6 +4130,30 @@ async function refresh() {
   } else {
     refreshSessionsBadgeOnly();
   }
+}
+
+function renderApiProfiles(profiles) {
+  const el = document.getElementById('api-accounts');
+  if (!profiles.length) { el.style.display = 'none'; return; }
+  el.style.display = '';
+  el.innerHTML = '<strong>Anthropic API accounts</strong><div class="muted">Fallback for native API requests. Promotional Max/Team API credits do not cover interactive Claude Code requests. Usage and balance are unavailable here.</div>' + profiles.map(p =>
+    '<div class="api-account-row"><div class="api-account-meta">' + escHtml(p.label) +
+    '</div>' +
+    '<label>Priority <input type="number" min="-1000" max="1000" value="' + Number(p.priority || 0) + '" id="api-priority-' + escHtml(p.name) + '"></label>' +
+    '<button onclick="saveApiProfile(\'' + escHtml(p.name) + '\')">Save</button>' +
+    '<button onclick="toggleApiProfile(\'' + escHtml(p.name) + '\',' + (!p.disabled) + ')">' + (p.disabled ? 'Enable' : 'Disable') + '</button></div>'
+  ).join('');
+}
+
+async function saveApiProfile(name) {
+  const priority = Number(document.getElementById('api-priority-' + name).value);
+  await fetch('/api/api-profiles', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, priority }) });
+  refresh();
+}
+
+async function toggleApiProfile(name, disabled) {
+  await fetch('/api/api-profiles', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, disabled }) });
+  refresh();
 }
 
 function fmtTokens(n) {
@@ -8180,6 +8233,9 @@ async function handleProxyRequest(clientReq, clientRes) {
       }
     } catch { /* not JSON: forward untouched and let upstream reject it */ }
   }
+  // Il fallback API-key riceve il body bufferizzato originale; l'identità
+  // Claude Code viene normalizzata solo nel percorso OAuth.
+  const apiBody = body;
   body = ensureClaudeCodeIdentity(clientReq.url, body);
   // The allowance this request draws on, for per-model walls (LOCAL-PATCHES 2026-09-25).
   const _modelKey = requestModelKey(body, clientReq.headers);
@@ -8189,6 +8245,45 @@ async function handleProxyRequest(clientReq, clientRes) {
   let deadline = Date.now() + REQUEST_DEADLINE_MS;
   const isDeadlineExceeded = () => Date.now() > deadline;
 
+  let allAccounts = loadAllAccountTokens();
+  const refreshAttempted = new Set();
+  const tryApiFallback = async (allowUntrackedOAuth = false) => {
+    if (_openaiCompat || !/^\/v1\/(?:messages|messages\/count_tokens)(?:\?|$)/.test(clientReq.url || '')) return false;
+    const activeToken = getActiveToken();
+    const untrackedOAuth = activeToken && !allAccounts.some(a => a.token === activeToken);
+    if (untrackedOAuth && !allowUntrackedOAuth) return false;
+    return routeApiFallback({
+      method: clientReq.method,
+      path: clientReq.url,
+      headers: stripHopByHopHeaders(clientReq.headers),
+      body: apiBody,
+      oauthAccounts: allAccounts,
+      isOAuthSelectable: a => isOAuthPotentiallySelectable(a, {
+        isAvailable: account => isAccountAvailable(account.token, account.expiresAt),
+        isCapped: account => _isOverUsageCap(account, accountState),
+        isModelBlocked: account => modelBlocks.blockedNames(_modelKey).has(account.name) && !modelBlocks.probeDue(account.name, _modelKey),
+        state: accountState.get(a.token) || {},
+        refreshAttempted: refreshAttempted.has(a.name) || refreshAttempted.has(a.label || a.name),
+      }),
+      send: (status, headers, content) => {
+        const clean = { ...headers };
+        for (const key of ['connection', 'transfer-encoding', 'content-length', 'content-encoding']) delete clean[key];
+        clientRes.writeHead(status, clean);
+        if (content && typeof content.pipe === 'function') content.pipe(clientRes);
+        else if (content && typeof content.getReader === 'function') Readable.fromWeb(content).pipe(clientRes);
+        else clientRes.end(content);
+      },
+      request: async (method, path, headers, payload) => {
+        const upstream = await fetch(new URL(path, 'https://api.anthropic.com'), {
+          method, headers, body: payload.length ? payload : undefined,
+          signal: AbortSignal.timeout(PROXY_TIMEOUT),
+        });
+        return { status: upstream.status, headers: Object.fromEntries(upstream.headers.entries()), stream: upstream.body };
+      },
+    });
+  };
+  if (await tryApiFallback()) return;
+
   // Check if keychain has a token we haven't saved yet (e.g. user just did /login)
   // Skip during error spirals to avoid creating bogus auto-accounts from stale keychain tokens
   if (_consecutive400s < 3) {
@@ -8197,7 +8292,8 @@ async function handleProxyRequest(clientReq, clientRes) {
     traceDiscovery('bail: skipped during 400 spiral', '', `consecutive400s=${_consecutive400s}`);
   }
 
-  let allAccounts = loadAllAccountTokens();
+  allAccounts = loadAllAccountTokens();
+  if (await tryApiFallback(true)) return;
   if (!allAccounts.length) {
     log('error', 'No accounts configured — trying passthrough');
     if (await _passthroughFallback(clientReq, clientRes, body, 'no-accounts')) return;
@@ -8214,7 +8310,6 @@ async function handleProxyRequest(clientReq, clientRes) {
   // The upstream 429 of a model's wall met on the way, handed back if nothing else can serve.
   let _modelWall = null;
   const billingMarkedTokens = new Set(); // tokens marked billing-unavailable this request
-  const refreshAttempted = new Set(); // track refresh attempts to prevent infinite loops
   let _bulkRefreshAttempted = false;   // per-request: tried force-refreshing all tokens?
   let _minimalHeaderRetried = false;   // per-request: tried minimal-header last resort?
 
@@ -8405,7 +8500,8 @@ async function handleProxyRequest(clientReq, clientRes) {
         } else if (result.ok) {
           refreshAttempted.add(preAcctName);
           invalidateAccountsCache();
-          const refreshed = loadAllAccountTokens().find(a => a.name === preAcct.name);
+          allAccounts = loadAllAccountTokens();
+          const refreshed = allAccounts.find(a => a.name === preAcct.name);
           if (refreshed) {
             token = refreshed.token;
             // In balance mode, don't clobber the keychain active pointer — forward
@@ -8550,6 +8646,7 @@ async function handleProxyRequest(clientReq, clientRes) {
           return;
         }
         // Genuine rate limit across all accounts — surface the exhaustion.
+        if (await tryApiFallback(true)) return;
         log('balance', '  → all accounts rate limited, returning 429');
         logEvent('all-exhausted', {});
         notify('All Accounts Exhausted', `All ${allAccounts.length} accounts rate-limited. Reset: ${getEarliestReset()}`);
@@ -8598,6 +8695,7 @@ async function handleProxyRequest(clientReq, clientRes) {
       if (!_perModel) log('switch', `${acctName} → 429 ${isTransient ? 'transient' : 'rate limited'} (retry-after: ${retryAfter}s)`);
 
       if (!settings.autoSwitch || isTransient) {
+        if (await tryApiFallback(true)) return;
         if (!isTransient) log('switch', '  → auto-switch OFF, returning 429 as-is');
         clientRes.writeHead(proxyRes.statusCode, proxyRes.headers);
         proxyRes.on('error', () => { try { clientRes.end(); } catch {} });
@@ -8636,6 +8734,7 @@ async function handleProxyRequest(clientReq, clientRes) {
       // No other account for this model: hand back Anthropic's 429 as it came, since it names
       // the model and when it returns, and the other models stay free (LOCAL-PATCHES 2026-09-25).
       if (_modelWall) {
+        if (await tryApiFallback(true)) return;
         log('switch', `  → no other account for ${_modelKey}, returning the upstream 429`);
         const upHeaders = _modelWall.headers;
         delete upHeaders['content-length'];
@@ -8646,6 +8745,7 @@ async function handleProxyRequest(clientReq, clientRes) {
       }
 
       // All exhausted
+      if (await tryApiFallback(true)) return;
       log('switch', '  → all accounts exhausted, returning 429');
       logEvent('all-exhausted', {});
       notify('All Accounts Exhausted', `All ${allAccounts.length} accounts rate-limited. Reset: ${getEarliestReset()}`);
@@ -8696,6 +8796,7 @@ async function handleProxyRequest(clientReq, clientRes) {
       logEvent('auth-expired', { account: acctName });
 
       if (!settings.autoSwitch && !balanceMode) {
+        if (await tryApiFallback(true)) return;
         log('switch', '  → auto-switch OFF — trying passthrough');
         if (await _passthroughFallback(clientReq, clientRes, body, '401-autoswitch-off')) return;
         clientRes.writeHead(401, { 'Content-Type': 'application/json' });
@@ -8729,6 +8830,7 @@ async function handleProxyRequest(clientReq, clientRes) {
 
       // No valid accounts left — try passthrough so Claude Code can re-auth
       log('switch', '  → no valid accounts remain — trying passthrough fallback');
+      if (await tryApiFallback(true)) return;
       notify('All Tokens Expired', 'No valid accounts remain — trying passthrough');
       if (await _passthroughFallback(clientReq, clientRes, body, 'all-401-expired')) return;
       clientRes.writeHead(401, { 'Content-Type': 'application/json' });
@@ -8788,6 +8890,7 @@ async function handleProxyRequest(clientReq, clientRes) {
       // No other account left. When every account answers 403 the cause is the
       // request, not the accounts, so the upstream error is the honest reply —
       // manufacturing a proxy error here would hide the real diagnosis.
+      if (await tryApiFallback(true)) return;
       log('switch', '  → no other account available — returning the upstream 403');
       clientRes.writeHead(403, { 'Content-Type': 'application/json' });
       clientRes.end(errBody);
@@ -9008,6 +9111,7 @@ async function handleProxyRequest(clientReq, clientRes) {
       // API key is a local placeholder, so passthrough would only turn this
       // into a misleading "Invalid bearer token" 401.
       if (isBillingError) {
+        if (await tryApiFallback(true)) return;
         log('billing', `${acctName}: no selectable account remains after billing error; returning upstream response`);
         clientRes.writeHead(400, proxyRes.headers);
         clientRes.end(bodyBuf);
@@ -9072,6 +9176,7 @@ async function handleProxyRequest(clientReq, clientRes) {
       // All strategies exhausted — try passthrough with original auth header
       // so Claude Code can reach the real API / trigger its own re-auth flow.
       log('error', `All 400 recovery strategies exhausted — trying passthrough fallback`);
+      if (await tryApiFallback(true)) return;
       if (await _passthroughFallback(clientReq, clientRes, body, 'all-400-strategies-exhausted')) return;
       // Passthrough also failed — return the best error we have
       if (bodyStr) {

@@ -58,6 +58,26 @@ Open a **new** terminal afterwards, so the updated `PATH` and
 
 **Requirements:** Node.js 18+, [Git for Windows](https://git-scm.com/download/win)
 (the `vdm` CLI is a bash script and runs under Git's bash), Claude Code CLI.
+
+### Anthropic API-key fallback (macOS)
+
+For native programmatic `POST /v1/messages` and `POST
+/v1/messages/count_tokens` requests, VDM can use API accounts after every OAuth
+account is unavailable. Store only account references and rotation settings in
+the ignored local `api-accounts.json`; put each key in macOS Keychain under the
+matching service and account. Example:
+
+```json
+[
+  { "name": "api-main", "label": "API main", "service": "vdm-anthropic", "account": "main", "workspaceId": "org-example", "priority": 100, "disabled": false },
+  { "name": "api-backup", "label": "API backup", "service": "vdm-anthropic", "account": "backup", "priority": 10, "disabled": false }
+]
+```
+
+VDM reads a key from Keychain only when routing to that account. API account
+profiles expose priority and enabled state in the dashboard; VDM does not infer
+API quota or balance. Promotional Max/Team API credits do not cover interactive
+Claude Code requests.
 No admin rights needed. python3 is *not* required.
 
 ### Upgrade
